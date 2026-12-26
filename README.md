@@ -26,10 +26,13 @@ SJ_WWW_PORT（預設 18082，0 停用）/ SJ_WS_PORT（預設 5997，
    登入→選伺服器→角色列表（可創角 cmd31/刪角 cmd34）→
    選角 cmd32 進圖（map1 楊柳野店，出生 100,100）。
 3. 操作：點格子或方向鍵/WASD 移動、點怪物攻擊、點 NPC
-   對話、聊天框 Enter 送出；NPC/怪物名稱色點與 HP 條、
-   玩家圖 assets/body_male1.png、地圖 assets/map1.png+json、
-   登入背景 assets/loginbg.png。背包/裝備/技能為骨架面板
-   （server 分頁摘要目前 count=0 空表，誠實顯示）。
+   對話、聊天框 Enter 送出；玩家 body+head 真幀朝向播幀、
+   怪物依 def_id 真幀站立/走路（assets/sprite_manifest.json
+   + assets/sprites/，tools/convert_sj_sprites.py 產出，PNG
+   懶載入；未對映 def 與 NPC/物品 fallback 色點）、地圖
+   assets/map1.png+json、登入背景 assets/loginbg.png。
+   背包/裝備/技能為骨架面板（server 分頁摘要目前 count=0
+   空表，誠實顯示）。
 4. 區網開啟：server 設 `SJ_PUBLIC_IP=<區網IP>`，並以該 IP
    開頁（wsproxy 白名單 127.0.0.1/localhost/SJ_PUBLIC_IP
    × login/game 實際 port）。port 覆寫時頁面可用
@@ -52,7 +55,9 @@ SJ_WWW_PORT（預設 18082，0 停用）/ SJ_WS_PORT（預設 5997，
 真 client 未實測；www client 瀏覽器未實測（WS e2e 以手刻
 RFC6455 驗證協定全流程，JS 語法檢查通過）；NPC/怪物種子
 座標推斷、HP/MP 與怪物 HP server 未下發（www 顯示骨架
-預設/只畫框）；地圖格值語意與 body sheet 格切分未解析；
+預設/只畫框）；地圖格值語意未解析；sprite .cd 幀表已解析
+（列數與 AO 不同），但 def_id 公式對映與方向列序為推斷、
+未經原 client 驗證（manifest 逐筆標 confidence）；
 戰鬥/背包/商店/天命/技能內容未接。
 
 ## 內容接線批（2026-12-26）
