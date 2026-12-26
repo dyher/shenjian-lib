@@ -1,0 +1,727 @@
+// 神劍內容系統 daemon（子批B）：職業表/轉職、陣營官階勳章兌換、
+// 遣兵、女僕、任務旗標。純邏輯供 game_d 調用，不碰封包/session。
+//
+// 資料來源：神劍設計推導.md、神劍client盤點.md（職業 enum 實測名）、
+// 內容推導補充-論壇官方Steam.md（Steam 官方/巴哈攻略/52pk）。
+// 【推斷】= 無直接證據、本檔為可玩骨架所定，之後以 client/攻略校準；
+// 未標者為上述文件有據。成人內容不納入。
+//
+// 約定（與 account_d/game_d 對齊）：
+// - chars.job / chars.level / chars.sex 在 chars 表；sex 0=男 1=女【推斷編碼，
+//   account_d 預設 0 且創角未寫 sex，女職需創角端補寫】。
+// - 銀兩/經驗/陣營/功績在 char_state（money/exp/faction/merit），
+//   faction 0=中立(綠) 1=俠客藍方 2=強盜紅方（game_d faction_name）。
+// - merit 為累計功績、官階由門檻推導（game_d rank_name 同門檻），
+//   勳章兌換是把陣營勳章物品換成功績，不扣功績、不降階。
+// - 名聲/善惡(正義)/積分 char_state 無欄位，暫存 char_flags
+//   （fame/justice/points），由任務/戰鬥端 set_flag/add_flag 寫入。
+// - 回傳一律 mapping：([ "ok":1/0, "msg":"繁中說明", ... ])，
+//   查詢類直接回 mapping / mixed*。game_d 只需把 msg 丟 sys_msg。
+#include <shenjian.h>
+
+int db;
+
+// 物品 id（data/sj_data.json 萃取實測名）
+#define ITEM_FACTION_COIN 97   // 陣營幣
+#define ITEM_MEDAL        98   // 陣營勳章
+#define ITEM_GUANYIN      599  // 官銀
+#define MAID_MAX          5    // 女僕最多 5 位【官方】
+
+string esc(string s) { return replace_string(s ? s : "", "'", "''"); }
+
+void setup() {
+    if (db) return;
+    // 與 account_d 同一 SQLite 檔（路徑寫死對齊 account_d，
+    // 不做 env 覆寫，避免兩 daemon 資料分家）。
+    db = db_connect("", "/data/shenjian.db");
+    // 以下四表與 account_d 同 schema，IF NOT EXISTS 保證本 daemon
+    // 可獨立先跑；正式寫入仍以 account_d API 為主（見下方 state/item）。
+    db_exec(db, "CREATE TABLE IF NOT EXISTS chars("
+        "id INTEGER PRIMARY KEY, account_id INTEGER, slot INTEGER, "
+        "name TEXT, level INTEGER DEFAULT 1, job INTEGER DEFAULT 0, "
+        "sex INTEGER DEFAULT 0, map INTEGER DEFAULT 1, "
+        "x INTEGER DEFAULT 100, y INTEGER DEFAULT 100, "
+        "UNIQUE(account_id, slot))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS char_state("
+        "account_id INTEGER, slot INTEGER, money INTEGER DEFAULT 1000,"
+        "exp INTEGER DEFAULT 0, faction INTEGER DEFAULT 0,"
+        "merit INTEGER DEFAULT 0, destiny TEXT DEFAULT '',"
+        "revealed INTEGER DEFAULT 0, PRIMARY KEY(account_id,slot))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS char_skills("
+        "account_id INTEGER, slot INTEGER, skill_id INTEGER,"
+        "level INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
+        "PRIMARY KEY(account_id,slot,skill_id))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS inventory("
+        "account_id INTEGER, slot INTEGER, item_id INTEGER,"
+        "qty INTEGER DEFAULT 1, PRIMARY KEY(account_id,slot,item_id))");
+    // 本批新增表
+    db_exec(db, "CREATE TABLE IF NOT EXISTS char_flags("
+        "account_id INTEGER, slot INTEGER, flag TEXT,"
+        "value INTEGER DEFAULT 0, text TEXT DEFAULT '',"
+        "updated_at INTEGER DEFAULT 0,"
+        "PRIMARY KEY(account_id,slot,flag))");
+    db_exec(db, "CREATE TABLE IF NOT EXISTS maids("
+        "id INTEGER PRIMARY KEY, account_id INTEGER, slot INTEGER,"
+        "name TEXT, kind TEXT DEFAULT 'combat',"
+        "level INTEGER DEFAULT 50, exp INTEGER DEFAULT 0,"
+        "hired_at INTEGER DEFAULT 0, last_settle INTEGER DEFAULT 0,"
+        "active INTEGER DEFAULT 1)");
+}
+
+// ---- 共用小工具 ----
+mapping fail(string msg) { return ([ "ok": 0, "msg": msg ]); }
+mapping okm(string msg) { return ([ "ok": 1, "msg": msg ]); }
+
+// 官銀換算銀兩【推斷】：預設 1 官銀 = 1000 兩（對照種子經濟：
+// 商店劍 300~550 兩、打怪 +5 兩、強盜轉職 10 萬/皇族 100 萬；
+// 女僕 10/30 官銀 => 1 萬/3 萬兩）。env SJ_GUANYIN_RATE 可覆寫。
+// 注意 game_d 改命收 100 兩 vs 推導天命石 10 官銀，兩者不一致待校準。
+int guanyin_rate() {
+    int n;
+    if (sscanf(mmorpg_env("SJ_GUANYIN_RATE", ""), "%d", n) && n > 0)
+        return n;
+    return 1000;
+}
+
+// chars 列（account_d query_char 不含 id 且空槽回 0，這裡直查 SQL）
+mapping char_row(int aid, int slot) {
+    setup();
+    int rows = db_exec(db, "SELECT name,level,job,sex FROM chars"
+        " WHERE account_id=" + aid + " AND slot=" + slot);
+    if (rows < 1) return 0;
+    mixed *r = db_fetch(db, 1);
+    return ([ "name": r[0], "level": r[1], "job": r[2], "sex": r[3],
+              "account_id": aid, "slot": slot ]);
+}
+
+// char_state 走 account_d API（load 會補天命/新手包種子，與 game_d 一致）
+mapping state(int aid, int slot) {
+    return load_object(ACCOUNT_D)->load_state(aid, slot);
+}
+void save_state(int aid, int slot, mapping st) {
+    load_object(ACCOUNT_D)->save_state(aid, slot, st);
+}
+int item_qty(int aid, int slot, int iid) {
+    return load_object(ACCOUNT_D)->query_item_qty(aid, slot, iid);
+}
+void add_item(int aid, int slot, int iid, int qty) {
+    load_object(ACCOUNT_D)->add_item(aid, slot, iid, qty);
+}
+int has_skill(int aid, int slot, int sid) {
+    foreach (mapping r in
+             load_object(ACCOUNT_D)->query_skills(aid, slot))
+        if (r["id"] == sid) return r["level"];
+    return 0;
+}
+
+// ============================================================
+// 任務旗標 char_flags（持久化 key-value，任務/系統共用）
+// flag 名建議英數底線（fame/justice/points/bingfu/...），
+// 任務旗標可用 quest_<id> 形狀；value 整數、text 文字二選一或並用。
+// ============================================================
+int valid_flag(string flag) {
+    if (!flag || flag == "" || strlen(flag) > 64) return 0;
+    if (strsrch(flag, "'") >= 0 || strsrch(flag, ";") >= 0
+        || strsrch(flag, " ") >= 0) return 0;
+    return 1;
+}
+int get_flag(int aid, int slot, string flag) {
+    setup();
+    if (!valid_flag(flag)) return 0;
+    int rows = db_exec(db, "SELECT value FROM char_flags"
+        " WHERE account_id=" + aid + " AND slot=" + slot
+        + " AND flag='" + esc(flag) + "'");
+    return rows < 1 ? 0 : db_fetch(db, 1)[0];
+}
+string get_flag_text(int aid, int slot, string flag) {
+    setup();
+    if (!valid_flag(flag)) return "";
+    int rows = db_exec(db, "SELECT text FROM char_flags"
+        " WHERE account_id=" + aid + " AND slot=" + slot
+        + " AND flag='" + esc(flag) + "'");
+    return rows < 1 ? "" : db_fetch(db, 1)[0];
+}
+int set_flag(int aid, int slot, string flag, int value) {
+    setup();
+    if (!valid_flag(flag)) return 0;
+    db_exec(db, "INSERT INTO char_flags(account_id,slot,flag,value,updated_at)"
+        " VALUES(" + aid + "," + slot + ",'" + esc(flag) + "',"
+        + value + "," + time() + ")"
+        " ON CONFLICT(account_id,slot,flag) DO UPDATE SET value="
+        + value + ",updated_at=" + time());
+    return 1;
+}
+int set_flag_text(int aid, int slot, string flag, string text) {
+    setup();
+    if (!valid_flag(flag)) return 0;
+    db_exec(db, "INSERT INTO char_flags(account_id,slot,flag,text,updated_at)"
+        " VALUES(" + aid + "," + slot + ",'" + esc(flag) + "','"
+        + esc(text) + "'," + time() + ")"
+        " ON CONFLICT(account_id,slot,flag) DO UPDATE SET text='"
+        + esc(text) + "',updated_at=" + time());
+    return 1;
+}
+// 累加旗標（名聲/正義/積分/兵符餘額），回新值
+int add_flag(int aid, int slot, string flag, int delta) {
+    int v = get_flag(aid, slot, flag) + delta;
+    set_flag(aid, slot, flag, v);
+    return v;
+}
+int delete_flag(int aid, int slot, string flag) {
+    setup();
+    if (!valid_flag(flag)) return 0;
+    db_exec(db, "DELETE FROM char_flags WHERE account_id=" + aid
+        + " AND slot=" + slot + " AND flag='" + esc(flag) + "'");
+    return 1;
+}
+mapping query_flags(int aid, int slot) {
+    setup();
+    mapping out = ([]);
+    int rows = db_exec(db, "SELECT flag,value,text FROM char_flags"
+        " WHERE account_id=" + aid + " AND slot=" + slot + " ORDER BY flag");
+    for (int r = 1; r <= rows; r++) {
+        mixed *row = db_fetch(db, r);
+        out[row[0]] = ([ "value": row[1], "text": row[2] ]);
+    }
+    return out;
+}
+
+// ============================================================
+// 職業表 22 職
+// id 順序【推斷】：照 client 盤點 enum 列舉順序（平民起），
+// 盤點列名實數 21，缺的第 22 職以 PatchNote「皇之天子」補【推斷】，
+// 待 client enum 逐值標定後校準 id。
+// 五大系【攻略】：戰鬥系/輔助系/匠師系/忍者系/弓守系（平民為起點）；
+// branch 為 52pk 系名（王者/俠者/惡者/醫者/藝術/匠心）。
+// faction_req: -1 不限【推斷】/ 0 中立綠名 / 1 藍方 / 2 紅方。
+// req_items: ({ ({物品id, 數量, 名稱}), ... })，id 對 sj_data 萃取表。
+// req_skills: 技能 id（sj_data skills），學會即可（等級門檻未定）。
+// req_flags: char_flags 門檻（fame 名聲/justice 正義值/points 積分），
+//   數值全【推斷】，推導只說「+名聲/善惡/積分」未給量。
+// titles: 五階稱號（俠客/名醫/皇族有據，餘【推斷】平行造名）。
+// ============================================================
+mapping mkjob(int id, string name, string name_m, string name_f, int sex,
+              string family, string branch, int faction_req, int *from_jobs,
+              int req_level, int req_money, mixed *req_items,
+              int *req_skills, mapping req_flags, string *titles,
+              string note) {
+    return ([ "id": id, "name": name, "name_m": name_m, "name_f": name_f,
+              "sex": sex, "family": family, "branch": branch,
+              "faction_req": faction_req, "from_jobs": from_jobs,
+              "req_level": req_level, "req_money": req_money,
+              "req_items": req_items, "req_skills": req_skills,
+              "req_flags": req_flags, "titles": titles, "note": note ]);
+}
+
+mixed *query_jobs() {
+    return ({
+    // id 名稱 男名 女名 sex 系 branch 陣營 前置 等級 銀兩 物品 技能 旗標 稱號 註
+    mkjob(0, "平民", "平民", "平民", -1, "平民", "平民", -1, ({}),
+        1, 0, ({}), ({}), ([]),
+        ({ "平民", "鄉民", "良民", "義民", "俠義平民" }),
+        "起步職業【攻略】；稱號【推斷】"),
+    mkjob(1, "貝勒", "貝勒", "格格", 0, "輔助系", "王者系", -1, ({ 0 }),
+        20, 1000000, ({}), ({ 15 }), ([ "fame": 50 ]),
+        ({ "虎門犬子", "小貝勒", "皇族爪牙", "貝勒", "皇族親王" }),
+        "皇族 lv20+名聲+100萬【攻略】；領導才華【補充】；五階末【推斷】"),
+    mkjob(2, "書生", "書生", "才女", 0, "輔助系", "藝術系", -1, ({ 0 }),
+        50, 0, ({ ({ 653, 1, "強韌狐皮" }) }), ({ 17 }), ([ "fame": 50 ]),
+        ({ "童生", "秀才", "舉人", "書生", "大儒" }),
+        "lv50+名聲+強韌狐皮【攻略】；藝技【補充】；稱號【推斷】"),
+    mkjob(3, "大名醫", "大名醫", "女名醫", 0, "輔助系", "醫者系", -1, ({ 0 }),
+        20, 0, ({ ({ 652, 1, "純白兔毛" }) }), ({ 9 }), ([ "fame": 50 ]),
+        ({ "蒙古大夫", "醫師學徒", "療傷之手", "濟世名醫", "神醫" }),
+        "名醫 lv20+名聲+白兔毛【攻略】；醫學【補充】；五階末【推斷】"),
+    mkjob(4, "強盜", "強盜", "女盜賊", 0, "戰鬥系", "惡者系", 2, ({ 0 }),
+        40, 100000, ({}), ({ 1 }), ([ "points": 100 ]),
+        ({ "嘍囉", "小賊", "山賊", "強盜", "綠林豪傑" }),
+        "lv40+積分+10萬【攻略】；刀劍武學【補充】；稱號【推斷】"),
+    mkjob(5, "大魔頭", "大魔頭", "女魔頭", 0, "戰鬥系", "惡者系", 2, ({ 4 }),
+        80, 0, ({}), ({ 1 }), ([ "points": 500 ]),
+        ({ "魔頭", "大魔頭", "魔教護法", "魔教長老", "武林大魔頭" }),
+        "強盜進階【推斷：等級/積分/稱號】"),
+    mkjob(6, "俠客", "俠客", "俠女", 0, "戰鬥系", "俠者系", 1, ({ 0 }),
+        40, 0, ({ ({ 651, 1, "金羽" }), ({ 619, 1, "銅塊" }),
+                  ({ 620, 1, "鐵塊" }), ({ 37, 1, "猛虎膽" }) }),
+        ({ 1 }), ([ "fame": 100, "justice": 50 ]),
+        ({ "習劍者", "識劍者", "劍使", "俠客", "武林俠士" }),
+        "lv40+名聲+善惡+金羽/銅鐵/虎膽【攻略】；銅鐵對銅塊/鐵塊【推斷】"),
+    mkjob(7, "武林大俠", "武林大俠", "武林聖女", 0, "戰鬥系", "俠者系", 1,
+        ({ 6 }), 80, 0, ({}), ({ 1 }), ([ "fame": 500, "justice": 200 ]),
+        ({ "劍使", "俠客", "武林俠士", "武林大俠", "一代宗師" }),
+        "俠客進階，PatchNote 三轉【盤點】；等級/門檻/稱號【推斷】"),
+    mkjob(8, "格格", "貝勒", "格格", 1, "輔助系", "王者系", -1, ({ 0 }),
+        20, 1000000, ({}), ({ 15 }), ([ "fame": 50 ]),
+        ({ "虎門千金", "小格格", "皇族爪牙", "格格", "皇族公主" }),
+        "皇族女版，同貝勒條件【推斷平行】；稱號【推斷】"),
+    mkjob(9, "才女", "書生", "才女", 1, "輔助系", "藝術系", -1, ({ 0 }),
+        50, 0, ({ ({ 653, 1, "強韌狐皮" }) }), ({ 17 }), ([ "fame": 50 ]),
+        ({ "閨秀", "才女學徒", "琴棋才女", "才女", "一代才女" }),
+        "書生女版，同書生條件【推斷平行】；稱號【推斷】"),
+    mkjob(10, "女名醫", "大名醫", "女名醫", 1, "輔助系", "醫者系", -1,
+        ({ 0 }), 20, 0, ({ ({ 652, 1, "純白兔毛" }) }), ({ 9 }),
+        ([ "fame": 50 ]),
+        ({ "蒙古大夫", "醫師學徒", "療傷之手", "女名醫", "神醫" }),
+        "名醫女版，同大名醫條件【推斷平行】"),
+    mkjob(11, "女盜賊", "強盜", "女盜賊", 1, "戰鬥系", "惡者系", 2, ({ 0 }),
+        40, 100000, ({}), ({ 1 }), ([ "points": 100 ]),
+        ({ "嘍囉", "小賊", "山賊", "女盜賊", "綠林豪傑" }),
+        "強盜女版，同強盜條件【推斷平行】；稱號【推斷】"),
+    mkjob(12, "女魔頭", "大魔頭", "女魔頭", 1, "戰鬥系", "惡者系", 2,
+        ({ 11 }), 80, 0, ({}), ({ 1 }), ([ "points": 500 ]),
+        ({ "魔頭", "女魔頭", "魔教護法", "魔教長老", "武林女魔頭" }),
+        "女盜賊進階【推斷：等級/積分/稱號】"),
+    mkjob(13, "俠女", "俠客", "俠女", 1, "戰鬥系", "俠者系", 1, ({ 0 }),
+        40, 0, ({ ({ 651, 1, "金羽" }), ({ 619, 1, "銅塊" }),
+                  ({ 620, 1, "鐵塊" }), ({ 37, 1, "猛虎膽" }) }),
+        ({ 1 }), ([ "fame": 100, "justice": 50 ]),
+        ({ "習劍者", "識劍者", "劍使", "俠女", "武林聖女" }),
+        "俠客女版，同俠客條件【推斷平行】"),
+    mkjob(14, "武林聖女", "武林大俠", "武林聖女", 1, "戰鬥系", "俠者系", 1,
+        ({ 13 }), 80, 0, ({}), ({ 1 }), ([ "fame": 500, "justice": 200 ]),
+        ({ "劍使", "俠女", "武林聖女", "聖女宗師", "一代宗師" }),
+        "俠女進階【推斷：等級/門檻/稱號】"),
+    mkjob(15, "鑄匠", "鑄匠", "煉師", 0, "匠師系", "匠心系", -1, ({ 0 }),
+        40, 0, ({ ({ 550, 1, "礦石" }), ({ 551, 1, "礦石" }),
+                  ({ 552, 1, "礦石" }), ({ 553, 1, "礦石" }) }),
+        ({ 99 }), ([ "fame": 50 ]),
+        ({ "學徒鐵匠", "鐵匠", "鑄匠師傅", "鑄匠", "神匠" }),
+        "lv40+名聲+4種礦石【攻略】；礦石 id 550-553【推斷對照】；鎔鑄【推斷】"),
+    mkjob(16, "煉師", "鑄匠", "煉師", 1, "匠師系", "匠心系", -1, ({ 0 }),
+        40, 0, ({ ({ 550, 1, "礦石" }), ({ 551, 1, "礦石" }),
+                  ({ 552, 1, "礦石" }), ({ 553, 1, "礦石" }) }),
+        ({ 99 }), ([ "fame": 50 ]),
+        ({ "學徒煉師", "煉師學徒", "煉師師傅", "煉師", "神煉師" }),
+        "鑄匠女版，同鑄匠條件【推斷平行】；稱號【推斷】"),
+    mkjob(17, "忍者", "忍者", "忍者", 0, "忍者系", "忍者系", 0, ({ 0 }),
+        60, 0, ({}), ({ 8, 65, 66 }), ([]),
+        ({ "下忍", "中忍", "上忍", "忍者", "影忍" }),
+        "平民60等綠名+忍者學/隱藏/潛行【推導後期版，早期lv80】；稱號【推斷】"),
+    mkjob(18, "忍者", "忍者", "忍者", 1, "忍者系", "忍者系", 0, ({ 0 }),
+        60, 0, ({}), ({ 8, 65, 66 }), ([]),
+        ({ "下忍", "中忍", "上忍", "忍者", "影忍" }),
+        "忍者女版，同忍者條件【推斷平行】；稱號【推斷】"),
+    mkjob(19, "弓守", "弓守", "弓守", 0, "弓守系", "弓守系", -1, ({ 0 }),
+        40, 0, ({}), ({ 127 }), ([]),
+        ({ "獵手", "弓手", "神射手", "弓守", "箭神" }),
+        "弓箭手正式名弓守【盤點】；lv40+弓箭學【推斷】；稱號【推斷】"),
+    mkjob(20, "弓守", "弓守", "弓守", 1, "弓守系", "弓守系", -1, ({ 0 }),
+        40, 0, ({}), ({ 127 }), ([]),
+        ({ "獵手", "弓手", "神射手", "弓守", "箭神" }),
+        "弓守女版，同弓守條件【推斷平行】；稱號【推斷】"),
+    mkjob(21, "皇之天子", "皇之天子", "皇之天女", 0, "輔助系", "王者系", -1,
+        ({ 1 }), 100, 0, ({}), ({ 15 }), ([ "fame": 1000 ]),
+        ({ "貝勒", "親王", "攝政王", "皇太子", "皇之天子" }),
+        "PatchNote 皇之天子【盤點】補第22職；lv100/名聲/稱號【推斷】"),
+    });
+}
+mapping job_def(int job_id) {
+    foreach (mapping j in query_jobs()) if (j["id"] == job_id) return j;
+    return 0;
+}
+string job_name(int job_id, int sex) {
+    mapping j = job_def(job_id);
+    if (!j) return "未知職業" + job_id;
+    return sex == 1 ? j["name_f"] : j["name_m"];
+}
+// 五階稱號：stage 1..5；title_for 以等級推階【推斷門檻，
+// 俠客識劍者 lv20/劍使 lv40 有據，其餘平行】。
+string job_title(int job_id, int stage) {
+    mapping j = job_def(job_id);
+    if (!j) return "";
+    if (stage < 1) stage = 1;
+    if (stage > 5) stage = 5;
+    return j["titles"][stage - 1];
+}
+int title_stage(int level) {
+    if (level >= 80) return 5;
+    if (level >= 60) return 4;
+    if (level >= 40) return 3;
+    if (level >= 20) return 2;
+    return 1;
+}
+string title_for(int job_id, int level) {
+    return job_title(job_id, title_stage(level));
+}
+string faction_label(int f) {
+    if (f == 1) return "俠客藍方";
+    if (f == 2) return "強盜紅方";
+    if (f == 0) return "中立綠名";
+    return "不限";
+}
+string flag_label(string flag) {
+    if (flag == "fame") return "名聲";
+    if (flag == "justice") return "正義值";
+    if (flag == "points") return "積分";
+    return flag;
+}
+
+// 轉職檢查（純檢查不扣東西）：回 ok/msg/reasons[]/job(目標定義)/char
+mapping check_job_change(int aid, int slot, int target) {
+    setup();
+    mapping ch = char_row(aid, slot);
+    if (!ch) return fail("找不到角色。");
+    mapping j = job_def(target);
+    if (!j) return fail("無此職業 id=" + target + "。");
+    string *reasons = ({});
+    if (ch["job"] == target)
+        reasons += ({ "已經是" + j["name"] + "了" });
+    if (sizeof(j["from_jobs"])) {
+        int from_ok = 0;
+        foreach (int fj in j["from_jobs"]) if (ch["job"] == fj) from_ok = 1;
+        if (!from_ok) {
+            string need = "";
+            foreach (int fj in j["from_jobs"])
+                need += (need == "" ? "" : "/") + job_name(fj, ch["sex"]);
+            reasons += ({ "前置職業須為" + need
+                          + "（目前" + job_name(ch["job"], ch["sex"]) + "）" });
+        }
+    }
+    if (j["sex"] >= 0 && ch["sex"] != j["sex"])
+        reasons += ({ j["name"] + "為" + (j["sex"] ? "女性" : "男性")
+                      + "職業" });
+    if (ch["level"] < j["req_level"])
+        reasons += ({ "等級需" + j["req_level"] + "（目前" + ch["level"] + "）" });
+    mapping st = state(aid, slot);
+    if (st["money"] < j["req_money"])
+        reasons += ({ "銀兩需" + j["req_money"] + "（目前" + st["money"] + "）" });
+    if (j["faction_req"] >= 0 && st["faction"] != j["faction_req"])
+        reasons += ({ "陣營須為" + faction_label(j["faction_req"])
+                      + "（目前" + faction_label(st["faction"]) + "）" });
+    foreach (mixed *it in j["req_items"])
+        if (item_qty(aid, slot, it[0]) < it[1])
+            reasons += ({ "需物品" + it[2] + "x" + it[1]
+                          + "（目前" + item_qty(aid, slot, it[0]) + "）" });
+    foreach (int sid in j["req_skills"])
+        if (!has_skill(aid, slot, sid))
+            reasons += ({ "需先學會技能 id=" + sid });
+    foreach (string flag in keys(j["req_flags"])) {
+        int have = get_flag(aid, slot, flag);
+        if (have < j["req_flags"][flag])
+            reasons += ({ flag_label(flag) + "需" + j["req_flags"][flag]
+                          + "（目前" + have + "）" });
+    }
+    mapping out = ([ "ok": sizeof(reasons) == 0, "job": j, "char": ch,
+                     "reasons": reasons ]);
+    out["msg"] = out["ok"]
+        ? "可轉職為" + j["name"] + "。"
+        : "無法轉職為" + j["name"] + "：" + implode(reasons, "；") + "。";
+    return out;
+}
+
+// 轉職執行：扣銀兩/消耗物品/改 chars.job；陣營綁定職同步 faction【推斷】。
+// 注意 game_d session 內 sess["char"]["job"] 是選角快照，
+// 調用端成功後須自行更新快照或重選角。
+mapping do_job_change(int aid, int slot, int target) {
+    mapping chk = check_job_change(aid, slot, target);
+    if (!chk["ok"]) return chk;
+    mapping j = chk["job"];
+    mapping st = state(aid, slot);
+    st["money"] -= j["req_money"];
+    if (j["faction_req"] >= 0) st["faction"] = j["faction_req"];
+    save_state(aid, slot, st);
+    foreach (mixed *it in j["req_items"]) add_item(aid, slot, it[0], -it[1]);
+    db_exec(db, "UPDATE chars SET job=" + target
+        + " WHERE account_id=" + aid + " AND slot=" + slot);
+    set_flag(aid, slot, "job_changed_at", time());
+    mapping out = okm("轉職成功：成為" + j["name"] + "（" + j["family"]
+        + "），稱號「" + title_for(target, chk["char"]["level"]) + "」"
+        + (j["req_money"] ? "，銀兩剩" + st["money"] : "") + "。");
+    out["job"] = j; out["money"] = st["money"];
+    out["title"] = title_for(target, chk["char"]["level"]);
+    return out;
+}
+
+// ============================================================
+// 陣營官階 / 勳章兌換 / 陣營幣
+// 官階門檻對齊 game_d rank_name（merit 10/50/200/500）；
+// 推導另記勳章兌換 10/50/50/200+忍書，數字對不上，待校準。
+// 陣營幣每小時 1-5 個依官階【推導】。
+// ============================================================
+mixed *rank_table() {
+    // name, merit門檻, 陣營幣/時, 遣兵上限【推斷】, 兵符領取量【推斷=上限】
+    return ({
+        ([ "name": "小兵", "merit": 0,   "coin": 1, "soldier_cap": 2 ]),
+        ([ "name": "少尉", "merit": 10,  "coin": 2, "soldier_cap": 5 ]),
+        ([ "name": "府尉", "merit": 50,  "coin": 3, "soldier_cap": 10 ]),
+        ([ "name": "統衛", "merit": 200, "coin": 4, "soldier_cap": 20 ]),
+        ([ "name": "將軍", "merit": 500, "coin": 5, "soldier_cap": 40 ]),
+    });
+}
+int rank_index(int merit) {
+    int idx = 0;
+    mixed *t = rank_table();
+    for (int i = 0; i < sizeof(t); i++)
+        if (merit >= t[i]["merit"]) idx = i;
+    return idx;
+}
+mapping rank_info(int merit) {
+    mixed *t = rank_table();
+    int idx = rank_index(merit);
+    mapping out = copy(t[idx]);
+    out["index"] = idx;
+    out["next"] = idx + 1 < sizeof(t) ? t[idx + 1]["name"] : "";
+    out["next_merit"] = idx + 1 < sizeof(t) ? t[idx + 1]["merit"] : 0;
+    out["need"] = out["next_merit"] ? out["next_merit"] - merit : 0;
+    return out;
+}
+// 勳章兌換：陣營勳章(98) x n -> merit +n【推斷 1:1】，n<=0 兌換全部
+mapping exchange_medals(int aid, int slot, int n) {
+    setup();
+    mapping st = state(aid, slot);
+    if (!st["faction"]) return fail("中立陣營無法兌換勳章，先加入藍方或紅方。");
+    int have = item_qty(aid, slot, ITEM_MEDAL);
+    if (n <= 0) n = have;
+    if (have < 1 || n > have)
+        return fail("陣營勳章不足（持有" + have + "）。");
+    string before = rank_info(st["merit"])["name"];
+    add_item(aid, slot, ITEM_MEDAL, -n);
+    st["merit"] += n;
+    save_state(aid, slot, st);
+    mapping ri = rank_info(st["merit"]);
+    mapping out = okm("兌換陣營勳章x" + n + "，功績" + st["merit"]
+        + "，官階" + ri["name"]
+        + (ri["name"] != before ? "（晉升！）" : "")
+        + (ri["next"] != "" ? "，距" + ri["next"] + "還差" + ri["need"] : "")
+        + "。");
+    out["merit"] = st["merit"]; out["rank"] = ri;
+    return out;
+}
+// 陣營幣每小時領取【推導 1-5 個】，冷卻存 char_flags
+mapping claim_faction_coins(int aid, int slot) {
+    setup();
+    mapping st = state(aid, slot);
+    if (!st["faction"]) return fail("中立陣營無陣營幣可領。");
+    int last = get_flag(aid, slot, "faction_coin_at");
+    int wait = last + 3600 - time();
+    if (last && wait > 0)
+        return fail("陣營幣冷卻中，還需" + (wait / 60 + 1) + "分鐘。");
+    int coins = rank_info(st["merit"])["coin"];
+    add_item(aid, slot, ITEM_FACTION_COIN, coins);
+    set_flag(aid, slot, "faction_coin_at", time());
+    mapping out = okm("領取陣營幣x" + coins + "（官階"
+        + rank_info(st["merit"])["name"] + "）。");
+    out["coins"] = coins;
+    return out;
+}
+
+// ============================================================
+// 遣兵：矛槍兵/弓兵【攻略改版文】，數量依官階、需兵符。
+// 兵符無對應物品名（sj_data 查無），以 char_flags "bingfu" 餘額
+// 表示【推斷】；領取量=遣兵上限、每日一次【推斷】。
+// 在營士兵數存 char_flags soldier_spear / soldier_bow，
+// 實際 NPC 生成/戰鬥由 game_d 依回傳數量處理。
+// ============================================================
+string soldier_kind(string kind) {
+    if (kind == "spear" || kind == "矛槍兵" || kind == "矛兵") return "spear";
+    if (kind == "bow" || kind == "弓兵" || kind == "弓箭兵") return "bow";
+    return "";
+}
+string soldier_label(string kind) {
+    return kind == "spear" ? "矛槍兵" : "弓兵";
+}
+mapping query_soldiers(int aid, int slot) {
+    setup();
+    mapping st = state(aid, slot);
+    mapping ri = rank_info(st["merit"]);
+    int spear = get_flag(aid, slot, "soldier_spear");
+    int bow = get_flag(aid, slot, "soldier_bow");
+    return ([ "ok": 1, "faction": st["faction"], "rank": ri,
+              "cap": ri["soldier_cap"], "spear": spear, "bow": bow,
+              "total": spear + bow, "bingfu": get_flag(aid, slot, "bingfu"),
+              "msg": "官階" + ri["name"] + "，遣兵上限" + ri["soldier_cap"]
+                  + "，在營矛槍兵" + spear + "/弓兵" + bow
+                  + "，兵符餘額" + get_flag(aid, slot, "bingfu") + "。" ]);
+}
+mapping grant_bingfu(int aid, int slot) {
+    setup();
+    mapping st = state(aid, slot);
+    if (!st["faction"]) return fail("中立陣營無兵符可領。");
+    int last = get_flag(aid, slot, "bingfu_at");
+    int wait = last + 86400 - time();
+    if (last && wait > 0)
+        return fail("兵符每日領取一次，還需" + (wait / 3600 + 1) + "小時。");
+    int amount = rank_info(st["merit"])["soldier_cap"];
+    int total = add_flag(aid, slot, "bingfu", amount);
+    set_flag(aid, slot, "bingfu_at", time());
+    mapping out = okm("依官階" + rank_info(st["merit"])["name"]
+        + "領取兵符x" + amount + "，餘額" + total + "。");
+    out["amount"] = amount; out["bingfu"] = total;
+    return out;
+}
+// 遣兵 n 名（n<=0 遣滿上限）：扣兵符 n、在營數 +n
+mapping dispatch_soldiers(int aid, int slot, string kind, int n) {
+    setup();
+    kind = soldier_kind(kind);
+    if (kind == "") return fail("兵種須為 spear（矛槍兵）或 bow（弓兵）。");
+    mapping q = query_soldiers(aid, slot);
+    if (!q["faction"]) return fail("中立陣營無法遣兵。");
+    int room = q["cap"] - q["total"];
+    if (room <= 0)
+        return fail("遣兵已達官階上限" + q["cap"] + "，先遣返或晉升官階。");
+    if (n <= 0 || n > room) n = room;
+    if (q["bingfu"] < n)
+        return fail("兵符不足（需" + n + "，餘額" + q["bingfu"]
+                    + "，先領兵符）。");
+    add_flag(aid, slot, "bingfu", -n);
+    int cur = add_flag(aid, slot, "soldier_" + kind, n);
+    mapping out = okm("遣出" + soldier_label(kind) + "x" + n
+        + "，在營" + soldier_label(kind) + cur + "，兵符剩"
+        + get_flag(aid, slot, "bingfu") + "。");
+    out["kind"] = kind; out["count"] = cur; out["dispatched"] = n;
+    out["soldiers"] = query_soldiers(aid, slot);
+    return out;
+}
+// 遣返（kind 可 spear/bow/all），兵符不退【推斷】
+mapping recall_soldiers(int aid, int slot, string kind) {
+    setup();
+    if (kind == "all") {
+        set_flag(aid, slot, "soldier_spear", 0);
+        set_flag(aid, slot, "soldier_bow", 0);
+        return okm("已遣返全部士兵。");
+    }
+    kind = soldier_kind(kind);
+    if (kind == "") return fail("兵種須為 spear/bow/all。");
+    set_flag(aid, slot, "soldier_" + kind, 0);
+    return okm("已遣返全部" + soldier_label(kind) + "。");
+}
+
+// ============================================================
+// 女僕：最多 5 位 AI 掛網【官方】；50等10官銀/80等30官銀/
+// 撿物10官銀【推導】，銀兩價 = 官銀 x guanyin_rate()【推斷換算】。
+// 名單萌萌/玲玲/喵喵/雙雙/茜茜與物品 id 為萃取實測，
+// 各自等級/種類分配【推斷】。掛網結算為純函式式結算：
+// game_d 在登入/定時呼叫 settle_maids 即可，不需常駐 tick。
+// ============================================================
+mixed *maid_catalog() {
+    int rate = guanyin_rate();
+    mixed *raw = ({
+        // name, item_id, level, kind, 官銀價
+        ({ "萌萌", 2070, 50, "combat", 10 }),
+        ({ "玲玲", 2071, 50, "combat", 10 }),
+        ({ "喵喵", 2073, 50, "pickup", 10 }),
+        ({ "雙雙", 2074, 80, "combat", 30 }),
+        ({ "茜茜", 2075, 80, "combat", 30 }),
+    });
+    mixed *out = ({});
+    foreach (mixed *r in raw)
+        out += ({ ([ "name": r[0], "item_id": r[1], "level": r[2],
+                     "kind": r[3], "price_guanyin": r[4],
+                     "price_silver": r[4] * rate ]) });
+    return out;
+}
+string maid_kind_label(string kind) {
+    return kind == "pickup" ? "撿物女僕" : "戰鬥女僕";
+}
+// 每分鐘收益【推斷】：戰鬥經驗=等級/5（50等10/分、80等16/分），
+// 撿物經驗減半+銀兩1/分（掉寶折銀）。game_d 預覽與結算共用。
+mapping maid_rate(string kind, int level) {
+    if (kind == "pickup")
+        return ([ "exp_per_min": level / 10, "money_per_min": 1 ]);
+    return ([ "exp_per_min": level / 5, "money_per_min": 0 ]);
+}
+mixed *query_maids(int aid, int slot) {
+    setup();
+    mixed *out = ({});
+    int rows = db_exec(db, "SELECT id,name,kind,level,exp,hired_at,"
+        "last_settle,active FROM maids WHERE account_id=" + aid
+        + " AND slot=" + slot + " ORDER BY id");
+    for (int r = 1; r <= rows; r++) {
+        mixed *row = db_fetch(db, r);
+        out += ({ ([ "id": row[0], "name": row[1], "kind": row[2],
+                     "level": row[3], "exp": row[4], "hired_at": row[5],
+                     "last_settle": row[6], "active": row[7] ]) });
+    }
+    return out;
+}
+// 雇傭：idx 為 maid_catalog 編號；pay_by "silver" 銀兩 / "guanyin" 官銀物品
+mapping hire_maid(int aid, int slot, int idx, string pay_by) {
+    setup();
+    mixed *cat = maid_catalog();
+    if (idx < 0 || idx >= sizeof(cat)) return fail("無此女僕編號。");
+    mapping c = cat[idx];
+    mixed *mine = query_maids(aid, slot);
+    if (sizeof(mine) >= MAID_MAX)
+        return fail("女僕最多" + MAID_MAX + "位，已滿。");
+    foreach (mapping m in mine)
+        if (m["name"] == c["name"])
+            return fail("已雇傭" + c["name"] + "，同名女僕不可重複。");
+    mapping st = state(aid, slot);
+    if (pay_by == "guanyin") {
+        if (item_qty(aid, slot, ITEM_GUANYIN) < c["price_guanyin"])
+            return fail("官銀不足（需" + c["price_guanyin"] + "，持有"
+                        + item_qty(aid, slot, ITEM_GUANYIN) + "）。");
+        add_item(aid, slot, ITEM_GUANYIN, -c["price_guanyin"]);
+    } else {
+        if (st["money"] < c["price_silver"])
+            return fail("銀兩不足（需" + c["price_silver"] + "兩 = "
+                        + c["price_guanyin"] + "官銀x" + guanyin_rate()
+                        + "【推斷換算】，持有" + st["money"] + "）。");
+        st["money"] -= c["price_silver"];
+        save_state(aid, slot, st);
+    }
+    int now = time();
+    db_exec(db, "INSERT INTO maids(account_id,slot,name,kind,level,"
+        "hired_at,last_settle) VALUES(" + aid + "," + slot + ",'"
+        + esc(c["name"]) + "','" + c["kind"] + "'," + c["level"]
+        + "," + now + "," + now + ")");
+    mapping out = okm("雇傭" + maid_kind_label(c["kind"]) + "「" + c["name"]
+        + "」（" + c["level"] + "等），目前" + (sizeof(mine) + 1)
+        + "/" + MAID_MAX + "位。");
+    out["maid"] = c; out["count"] = sizeof(mine) + 1;
+    out["money"] = st["money"];
+    return out;
+}
+mapping dismiss_maid(int aid, int slot, int maid_id) {
+    setup();
+    // 先結算再解雇，避免掛網收益蒸發
+    mapping settled = settle_maids(aid, slot);
+    int rows = db_exec(db, "SELECT name FROM maids WHERE id=" + maid_id
+        + " AND account_id=" + aid + " AND slot=" + slot);
+    if (rows < 1) return fail("找不到此女僕。");
+    string name = db_fetch(db, 1)[0];
+    db_exec(db, "DELETE FROM maids WHERE id=" + maid_id
+        + " AND account_id=" + aid + " AND slot=" + slot);
+    mapping out = okm("已解雇女僕「" + name + "」"
+        + (settled["total_exp"] ? "，結算經驗+" + settled["total_exp"] : "")
+        + "。");
+    out["settled"] = settled;
+    return out;
+}
+// 掛網結算（可指定 now 供測試）：每位 active 女僕依分鐘計，
+// 單次上限 12 小時【推斷防爆】；收益入 char_state exp/money，
+// 女僕自身 exp 累計、last_settle 更新。
+mapping settle_maids_at(int aid, int slot, int now) {
+    setup();
+    mixed *mine = query_maids(aid, slot);
+    int total_exp = 0, total_money = 0;
+    mixed *detail = ({});
+    foreach (mapping m in mine) {
+        if (!m["active"]) continue;
+        int mins = (now - m["last_settle"]) / 60;
+        if (mins < 0) mins = 0;
+        if (mins > 720) mins = 720;
+        mapping rate = maid_rate(m["kind"], m["level"]);
+        int gain_exp = rate["exp_per_min"] * mins;
+        int gain_money = rate["money_per_min"] * mins;
+        total_exp += gain_exp; total_money += gain_money;
+        detail += ({ ([ "id": m["id"], "name": m["name"], "mins": mins,
+                        "exp": gain_exp, "money": gain_money ]) });
+        db_exec(db, "UPDATE maids SET exp=exp+" + gain_exp
+            + ",last_settle=" + now + " WHERE id=" + m["id"]);
+    }
+    if (total_exp || total_money) {
+        mapping st = state(aid, slot);
+        st["exp"] += total_exp; st["money"] += total_money;
+        save_state(aid, slot, st);
+    }
+    mapping out = okm(sizeof(mine)
+        ? "女僕掛網結算：經驗+" + total_exp + "，銀兩+" + total_money + "。"
+        : "尚無女僕。");
+    out["total_exp"] = total_exp; out["total_money"] = total_money;
+    out["detail"] = detail; out["count"] = sizeof(mine);
+    return out;
+}
+mapping settle_maids(int aid, int slot) {
+    return settle_maids_at(aid, slot, time());
+}

@@ -1,19 +1,4 @@
-# 神劍 Online — LPC 重寫 server（獨立專案）
-
-琪薇遊戲工坊已停服台灣武俠 MMORPG《神劍 Online》的民間保存重寫：用 [LithosNet](https://github.com/dyher/LithosNet) driver（C# 跨平台 MUD/MMORPG driver）+ LPC 重寫 server。協定與 AO 同框架（Game 金鑰 GODSWORD），天命、25 技能格、三陣營依論壇資料與 client 萃取推導實作，www 頁遊版開瀏覽器即玩。
-
-## 快速開始
-
-1. 先取得 driver：https://github.com/dyher/LithosNet （下載 Release 包或自行編譯）
-2. 啟動：`dotnet <LithosNet>/neolith-sharp.dll -f config.shenjian`
-3. 瀏覽器開 http://127.0.0.1:18082/ ，示範帳號 hero/secret 登入進圖。
-4. 真 client：改 IPData.ini LoginServer port 11042、IP 指 server（未實測）。
-
-## 授權
-
-LPC 程式碼 MIT（見 LICENSE）；萃取資料與美術資產權利屬原工作室，見 NOTICE.md。不包售後，歡迎 fork 改進。
-
----
+# 神劍 — NeolithSharp + LPC 重寫骨架
 
 ao-lib 平移（協定框架同 AO，見 ../神劍封包表.md）。
 Login :11042、Game :2011【推斷】、Game 金鑰 GODSWORD、
@@ -22,7 +7,7 @@ Login :11042、Game :2011【推斷】、Game 金鑰 GODSWORD、
 ## 啟動
 
 ```sh
-cd examples/shenjian-lib
+cd shenjian-lib
 dotnet <NeolithSharp>/neolith-sharp.dll -f config.shenjian
 # [sj] login :11042 game :2011 (SQLite /data/shenjian.db)
 # [sj] www http://127.0.0.1:18082/ (wsproxy :5997)

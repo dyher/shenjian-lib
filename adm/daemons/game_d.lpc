@@ -7,6 +7,7 @@
 mapping sessions;
 mapping seed;
 mapping sj;
+mapping content;
 mapping monsters;
 mapping ground;
 int next_char_num;
@@ -17,10 +18,23 @@ void create() {
     seed = data ? from_json(data) : ([]);
     string sd = read_file("/data/sj_data.json");
     sj = sd ? from_json(sd) : ([]);
+    string cd = read_file("/data/content.json");
+    content = cd ? from_json(cd) : ([]);
     monsters = ([]); ground = ([]); next_ground = 4000;
     foreach (mapping m in seed["monsters"]) {
         mapping mm = copy(m); mm["curhp"] = m["hp"]; monsters[m["id"]] = mm;
     }
+    // 怪物分佈真座標【blk真格+推斷散佈】：全圖 1636 隻進 monsters
+    int mid = 10000;
+    foreach (mapping md in content["monster_dist"])
+        foreach (mapping sp in md["spawns"]) {
+            monsters[mid] = ([ "id": mid, "name": "怪物" + sp["def_id"],
+                "name_big5_hex": "", "x": sp["x"], "y": sp["y"],
+                "def_id": sp["def_id"], "hp": sp["hp"], "curhp": sp["hp"],
+                "exp": sp["exp"], "atk": sp["atk"], "map": md["map_id"],
+                "drop_item": 2 ]);
+            mid++;
+        }
 }
 void on_connect(int conn, mapping info) {
     sessions[conn] = ([]);
@@ -228,7 +242,7 @@ void on_load_complete(int conn, mapping packet) {
     sess["state"] = 21;
     buffer recs = allocate_buffer(0);
     foreach (mapping npc in seed["npcs"]) recs += record_addnpc(npc);
-    foreach (mixed mid in keys(monsters)) if (monsters[mid]["curhp"] > 0) recs += record_addmonster(monsters[mid]);
+    foreach (mixed mid in keys(monsters)) if (monsters[mid]["curhp"] > 0 && (!monsters[mid]["map"] || monsters[mid]["map"] == sess["map"])) recs += record_addmonster(monsters[mid]);
     foreach (mixed c in keys(sessions))
         if (c != conn && sessions[c]["state"] == 21)
             recs += record_addplayer(c);
@@ -533,11 +547,19 @@ int handle_command(int conn, string text) {
     }
     else if (cmd == "shop") do_shop(conn);
     else if (cmd == "buy") do_buy(conn, arg);
+    else if (cmd == "buyitem") do_buyitem(conn, arg);
     else if (cmd == "sell") do_sell(conn, arg);
     else if (cmd == "use") do_use(conn, arg);
     else if (cmd == "pickup") do_pickup(conn, arg);
     else if (cmd == "status") do_status(conn);
-    else if (cmd == "help") sys_msg(conn, "指令：/fortune算命 /reroll改命 /learn id /equipskill id /faction blue|red|neutral /shop /buy n /sell id /use id /pickup gid /status");
+    else if (cmd == "dialogue") do_dialogue(conn, arg);
+    else if (cmd == "shops") do_shops(conn);
+    else if (cmd == "job") do_job_cmd(conn, arg, text);
+    else if (cmd == "maid") do_maid_cmd(conn, arg, text);
+    else if (cmd == "soldier") do_soldier_cmd(conn, arg, text);
+    else if (cmd == "medal") sys_msg(conn, load_object(CONTENT_D)->exchange_medals(sessions[conn]["account_id"], sessions[conn]["slot"], arg)["msg"]);
+    else if (cmd == "coins") sys_msg(conn, load_object(CONTENT_D)->claim_faction_coins(sessions[conn]["account_id"], sessions[conn]["slot"])["msg"]);
+    else if (cmd == "help") sys_msg(conn, "指令：/fortune算命 /reroll改命 /learn id /equipskill id /faction blue|red|neutral /shop /shops /dialogue id /job [id] /maid [hire n] /soldier [spear|bow n] /medal /coins /buy n /sell id /use id /pickup gid /status");
     else return 0;
     return 1;
 }
@@ -550,4 +572,71 @@ void do_npc_click(int conn, int target) {
         return;
     }
     sys_msg(conn, "NPC：...");
+}
+
+// ---- 內容深化：對話事件鏈/全商店/轉職女僕遣兵（content_d）----
+void do_dialogue(int conn, int did) {
+    mapping d = content["dialogues"]["" + did];
+    if (!d) { sys_msg(conn, "無此對話段（1-9578）。"); return; }
+    sys_msg(conn, "NPC對話#" + did + "【" + d["cat"] + "】" + d["text"]);
+    // 事件鏈：依分類接系統動作【推斷鏈】
+    if (d["cat"] == "商店") do_shops(conn);
+    else if (d["cat"] == "轉職") do_job_cmd(conn, -1, "");
+    else if (d["cat"] == "陣營") do_faction(conn, -1);
+}
+void do_shops(int conn) {
+    string t = "全商店（/buyitem 物品id 購買）：";
+    foreach (mapping sh in content["shops"])
+        t += " " + sh["name"] + sizeof(sh["items"]) + "件";
+    sys_msg(conn, t);
+}
+void do_job_cmd(int conn, int arg, string text) {
+    mapping sess = sessions[conn];
+    object cd = load_object(CONTENT_D);
+    if (strsrch(text, "list") >= 0 || arg <= 0) {
+        string t = "職業22職（/job id 轉職）：";
+        foreach (mapping j in cd->query_jobs()) t += " " + j["id"] + j["name_m"];
+        sys_msg(conn, t); return;
+    }
+    mapping r = cd->do_job_change(sess["account_id"], sess["slot"], arg);
+    sys_msg(conn, r["msg"]);
+    if (r["ok"]) sess["char"]["job"] = arg;
+}
+void do_maid_cmd(int conn, int arg, string text) {
+    mapping sess = sessions[conn]; object cd = load_object(CONTENT_D);
+    if (strsrch(text, "hire") >= 0)
+        sys_msg(conn, cd->hire_maid(sess["account_id"], sess["slot"], arg, "silver")["msg"]);
+    else if (strsrch(text, "settle") >= 0)
+        sys_msg(conn, cd->settle_maids(sess["account_id"], sess["slot"])["msg"]);
+    else {
+        string t = "女僕（/maid hire n 雇傭）：";
+        int i = 0;
+        foreach (mapping m in cd->maid_catalog()) t += " [" + (i++) + "]" + m["name"];
+        sys_msg(conn, t);
+    }
+}
+void do_soldier_cmd(int conn, int arg, string text) {
+    mapping sess = sessions[conn]; object cd = load_object(CONTENT_D);
+    if (strsrch(text, "bingfu") >= 0)
+        sys_msg(conn, cd->grant_bingfu(sess["account_id"], sess["slot"])["msg"]);
+    else if (strsrch(text, "spear") >= 0)
+        sys_msg(conn, cd->dispatch_soldiers(sess["account_id"], sess["slot"], "spear", arg)["msg"]);
+    else if (strsrch(text, "bow") >= 0)
+        sys_msg(conn, cd->dispatch_soldiers(sess["account_id"], sess["slot"], "bow", arg)["msg"]);
+    else sys_msg(conn, "遣兵：/soldier bingfu 領兵符 /soldier spear n /soldier bow n");
+}
+
+void do_buyitem(int conn, int iid) {
+    mapping sess = sessions[conn];
+    foreach (mapping sh in content["shops"])
+        foreach (mapping it in sh["items"]) if (it["item_id"] == iid) {
+            mapping st = load_object(ACCOUNT_D)->load_state(sess["account_id"], sess["slot"]);
+            if (st["money"] < it["price"]) { sys_msg(conn, "銀兩不足，需" + it["price"] + "兩。"); return; }
+            st["money"] -= it["price"];
+            load_object(ACCOUNT_D)->save_state(sess["account_id"], sess["slot"], st);
+            load_object(ACCOUNT_D)->add_item(sess["account_id"], sess["slot"], iid, 1);
+            sys_msg(conn, "買下" + it["name"] + " " + it["price"] + "兩，銀兩剩" + st["money"] + "。");
+            push_summaries(conn); return;
+        }
+    sys_msg(conn, "全商店無此物品id。");
 }
