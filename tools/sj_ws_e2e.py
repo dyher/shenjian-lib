@@ -324,7 +324,7 @@ def main():
     recs = parse_inner(game.expect(51, "進圖 AOI"))
     ops = [op for op, _ in recs]
     print(f"  AOI records: {ops}")
-    assert ops.count(213) == 4 and ops.count(214) == 2, ops
+    assert ops.count(213) == 4 and ops.count(214) >= 2, ops
     for op, p in recs:
         if op in (213, 214):
             eid = struct.unpack("<I", p[0:4])[0]

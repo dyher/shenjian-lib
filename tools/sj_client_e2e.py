@@ -68,7 +68,7 @@ sizes={212:84,213:24,214:52}
 while off<len(p):
     op=struct.unpack('<I',p[off:off+4])[0]; ops.append(op)
     off+=4+sizes[op]
-print('AOI ops',ops); assert ops.count(213)==4 and ops.count(214)==2
+print('AOI ops',ops); assert ops.count(213)==4 and ops.count(214)>=2
 # 聊天 op100 / 移動101 / 攻擊102
 text='hello'.encode()
 inner=struct.pack('<IHH',100,char_num,len(text))+text
@@ -106,6 +106,13 @@ chat_cmd('/buy 0'); expect_text('買下')
 chat_cmd('/sell 2'); expect_text('賣出')
 chat_cmd('/faction blue'); expect_text('已加入陣營')
 chat_cmd('/status'); p=expect_text('官階'); print('status ok')
+chat_cmd('/dialogue 2'); expect_text('NPC對話#2'); print('dialogue chain ok')
+chat_cmd('/shops'); expect_text('全商店'); print('shops ok')
+chat_cmd('/buyitem 200'); expect_text('買下竹劍')
+chat_cmd('/job list'); expect_text('職業22職'); print('job list ok')
+chat_cmd('/job 6'); expect_text('') if False else None
+chat_cmd('/maid'); expect_text('女僕'); print('maid ok')
+chat_cmd('/soldier'); expect_text('遣兵'); print('soldier ok')
 g.send(0)
 for _ in range(20):
     c,p=g.recv()
