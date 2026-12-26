@@ -40,8 +40,10 @@ void on_check(int conn, mapping packet) {
     if (acct["status"] == 4) { fail_close(conn, 17); return; }
     if (acct["status"] == 0x12) { fail_close(conn, 18); return; }
     string ip = mmorpg_env("SJ_PUBLIC_IP", "127.0.0.1");
-    int game_port = 2011;
-    sscanf(mmorpg_env("SJ_GAME_PORT", "2011"), "%d", game_port);
+    // token 權轉移：驗證成功發 game scope token，game manager 兌換
+    load_object(MANAGER_D)->token_issue("game", f["id"], 300);
+    int game_port = load_object(MANAGER_D)->query_port("game", 2011);
+    sscanf(mmorpg_env("SJ_GAME_PORT", "" + game_port), "%d", game_port);
     write("[sj-login] " + f["id"] + " ok\n");
     mmorpg_conn_send(conn, 16, ([ "count": 1, "servers": ({
         ([ "name": "GodSword", "ip": ip, "port": game_port,

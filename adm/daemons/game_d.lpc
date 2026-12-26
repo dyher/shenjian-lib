@@ -72,6 +72,11 @@ void on_check(int conn, mapping packet) {
     mapping acct = load_object(ACCOUNT_D)->check_login(f["id"], f["pw"]);
     if (!acct || acct["status"] != 0) { fail_close(conn, 15); return; }
     sessions[conn]["account_id"] = acct["id"];
+    // token 權轉移兌換（login 發、game 收，一次性）；
+    // 無 token = 直接連 game，帳密已驗證放行並記錄。
+    int handoff = load_object(MANAGER_D)
+        ->token_redeem_subject("game", f["id"]);
+    sessions[conn]["handoff"] = handoff;
     write("[sj-game] " + f["id"] + " ok\n");
 }
 int require_account(int conn) {
