@@ -1,0 +1,46 @@
+// 神劍 mudlib 的 master 物件：對應 driver 啟動與連線 apply。
+// epilog 啟動 Login/Game 兩個 listener（同一 driver 程序）。
+
+#include <globals.h>
+
+string get_root_uid() { return "root"; }
+string get_bb_uid() { return "backbone"; }
+string creator_file(string str) { return "root"; }
+string author_file(string str) { return "root"; }
+string domain_file(string str) { return "root"; }
+
+object connect() { return clone_object(USER_OB); }
+
+void shut_down(int code) { write("Shutting down: " + code + "\n"); }
+
+void epilog(int load_empty) {
+    if (load_empty) return;
+    load_object("/adm/boot")->start();
+}
+
+void preload(string file) { }
+object compile_object(string file) { return 0; }
+mixed error_handler(string err, string where, int line) {
+    write("Error: " + err + " in " + where + "\n");
+    return 0;
+}
+void log_error(string file, string message) { }
+
+mixed valid_read(string file, string uid, string euid) { return 1; }
+mixed valid_write(string file, string uid, string euid) { return 1; }
+mixed valid_shadow(object ob) { return 1; }
+mixed valid_object(object ob) { return 1; }
+mixed valid_bind(object ob) { return 1; }
+mixed valid_socket(object ob, int fd) { return 1; }
+mixed valid_hide(object ob) { return 1; }
+mixed valid_exec(string prog) { return 1; }
+mixed valid_override(string file, string fun) { return 1; }
+mixed valid_save_binary(string file) { return 1; }
+mixed valid_seteuid(object ob, string uid) { return 1; }
+mixed valid_database(object ob, string action, mixed *info) { return 1; }
+mixed valid_crash(string file) { return 1; }
+string object_name(object ob) { return file_name(ob); }
+int apply_light(object ob, int n) { return 0; }
+void move_shadow(object from, object to) { }
+void remove_shadow(object ob) { }
+object shadow_object(object ob) { return 0; }
